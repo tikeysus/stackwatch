@@ -15,6 +15,7 @@
 #include "tracer/tracer.h"
 
 #include <cerrno>
+#include <stdexcept>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -179,19 +180,112 @@ void reportFixtureInventory() {
 	}
 }
 
-// --- Cases -----------------------------------------------------------------
+// --- Assertion helpers -----------------------------------------------------
+
+// True iff run() on this path throws. Deliberately catches runtime_error
+// and not std::exception: the unimplemented stub throws logic_error, which
+// must NOT satisfy these cases.
+bool throwsOn(const std::string& path) {
+	stackwatch::Tracer tracer(path);
+	try {
+		tracer.run();
+	} catch (const std::runtime_error&) {
+		return true;
+	}
+	std::printf("    expected a throw, got a normal return\n");
+	return false;
+}
+
+// True iff this process has no unreaped children left.
+bool nothingUnreaped() {
+	int status = 0;
+	errno = 0;
+	const pid_t r = waitpid(-1, &status, WNOHANG);
+	if (r == -1 && errno == ECHILD) {
+		return true;
+	}
+	std::printf("    waitpid(-1) returned %d (errno %d) -- a child was left behind\n",
+		static_cast<int>(r), errno);
+	return false;
+}
+
+// Copies a fixture to a temp path and makes it executable. Several launch
+// failures need a file that is readable and +x but not runnable, which no
+// committed fixture is: the repo's non-ELF files are mode 644, so without
+// this they would fail with EACCES and never reach ENOEXEC.
+std::string executableCopy(const std::string& fixture_name, const std::string& stem) {
+	const std::filesystem::path dst =
+		std::filesystem::temp_directory_path() / ("stackwatch_" + stem);
+	std::error_code ec;
+	std::filesystem::remove(dst, ec);
+	std::filesystem::copy_file(fixture(fixture_name), dst, ec);
+	if (ec) {
+		return std::string();
+	}
+	std::filesystem::permissions(dst, std::filesystem::perms::owner_all, ec);
+	return dst.string();
+}
+
+// --- A: launch failure -----------------------------------------------------
 //
-// TODO(#4): the case bodies land once the TargetStatus shape is settled --
-// they cannot be written against a signature that does not exist yet. The
-// agreed set is A1-A7 (launch failure), B8-B12 (normal termination),
-// C13-C16 (death by signal), D17-D18 (loop reuse, stdout). D19 (EXITKILL)
-// is a separate ctest entry, tools/test/check-exitkill.sh, not a case here.
+// Every case here asserts a throw rather than a hang. The AC wording is
+// "surfaces as an error, not a hang", and the harness timeout is what makes
+// the second half of that enforceable.
+
+void casesLaunchFailure() {
+	runCase("A1 missing path throws", [] {
+		return throwsOn(fixture("no_such_target_a1"));
+	});
+
+	runCase("A2 non-executable file throws", [] {
+		// target_behaviour.c is committed mode 644: readable, not +x.
+		return throwsOn(fixture("target_behaviour.c"));
+	});
+
+	runCase("A3 directory throws", [] {
+		return throwsOn(std::string(FIXTURES_DIR));
+	});
+
+	runCase("A4 non-ELF executable file throws", [] {
+		const std::string path = executableCopy("hello_nonelf_text.txt", "a4_text");
+		if (path.empty()) {
+			std::printf("    could not stage the copy\n");
+			return false;
+		}
+		return throwsOn(path);
+	});
+
+	runCase("A5 zero-byte executable file throws", [] {
+		const std::string path = executableCopy("hello_empty", "a5_empty");
+		if (path.empty()) {
+			std::printf("    could not stage the copy\n");
+			return false;
+		}
+		return throwsOn(path);
+	});
+
+	runCase("A6 empty path throws", [] {
+		return throwsOn("");
+	});
+
+	runCase("A7 failed launch leaves nothing unreaped", [] {
+		// The trap this exists for: throwing on exec failure unwinds past
+		// the waitpid unless the implementation reaps first, leaking one
+		// zombie per failed launch.
+		if (!throwsOn(fixture("no_such_target_a7"))) {
+			return false;
+		}
+		return nothingUnreaped();
+	});
+}
 
 } // namespace
 
 int main() {
 	std::printf("--- tracer_tests ---\n");
 	reportFixtureInventory();
+
+	casesLaunchFailure();
 
 	std::printf("--- %d case(s): %d failed, %d skipped ---\n",
 		g_cases, g_failures, g_skipped);
