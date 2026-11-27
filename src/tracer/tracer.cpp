@@ -11,10 +11,11 @@ void Tracer::setBreakpoints(const std::vector<DangerousCallSite>& sites) {
 	breakpoints_ = sites;
 }
 
-void Tracer::run() {
-	// TODO(M1): fork(); child does PTRACE_TRACEME + execv(target_path_);
-	// parent waits, plants INT3 (0xCC) at each breakpoints_ address, and on
-	// SIGTRAP reads rdi/rsi/rdx via PTRACE_GETREGS to build a BreakpointHit.
+TargetStatus Tracer::run() {
+	// TODO(#4): fork(); child does PTRACE_TRACEME + execv(target_path_);
+	// parent waits for the post-exec SIGTRAP, sets PTRACE_O_EXITKILL, then
+	// drives continue/wait until the child exits. Breakpoint planting is
+	// #6, register reads are #7.
 	throw std::logic_error("Tracer::run not implemented");
 }
 
