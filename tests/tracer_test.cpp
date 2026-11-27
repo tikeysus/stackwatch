@@ -17,6 +17,7 @@
 #include <cerrno>
 #include <stdexcept>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <string>
@@ -279,6 +280,175 @@ void casesLaunchFailure() {
 	});
 }
 
+// Skips rather than fails when the fixture is absent: the tracer targets
+// are built by tools/fixtures/build-tracer-fixtures.sh, which needs an
+// x86-64 toolchain and is not run by the build. Same convention as
+// elf_reader_test.cpp.
+template <typename Fn>
+void runFixtureCase(const std::string& case_name, const std::string& fixture_name, Fn fn,
+	unsigned timeout_ms = kDefaultTimeoutMs) {
+	if (!fixtureExists(fixture_name)) {
+		skip(case_name, "missing fixture " + fixture_name);
+		return;
+	}
+	runCase(case_name, fn, timeout_ms);
+}
+
+bool expectExited(const std::string& path, int want_code) {
+	stackwatch::Tracer tracer(path);
+	const stackwatch::TargetStatus status = tracer.run();
+
+	if (status.kind != stackwatch::TargetStatus::Kind::Exited) {
+		std::printf("    expected Exited, got Signaled (signal %d)\n", status.signal);
+		return false;
+	}
+	if (status.exit_code != want_code) {
+		std::printf("    expected exit code %d, got %d\n", want_code, status.exit_code);
+		return false;
+	}
+	return true;
+}
+
+bool expectSignaled(const std::string& path, int want_signal) {
+	stackwatch::Tracer tracer(path);
+	const stackwatch::TargetStatus status = tracer.run();
+
+	if (status.kind != stackwatch::TargetStatus::Kind::Signaled) {
+		std::printf("    expected Signaled, got Exited (code %d)\n", status.exit_code);
+		return false;
+	}
+	if (status.signal != want_signal) {
+		std::printf("    expected signal %d, got %d\n", want_signal, status.signal);
+		return false;
+	}
+	return true;
+}
+
+// --- B: normal termination -------------------------------------------------
+//
+// Expected values measured in the x86-64 VM on 2026-11-26 with a bare
+// fork/exec/waitpid harness, no ptrace involved:
+//
+//   target_exit42   raw=0x2a00  WIFEXITED  42
+//   target_exit255  raw=0xff00  WIFEXITED  255
+//   target_exit256  raw=0x0000  WIFEXITED  0
+//   hello_dyn       raw=0x0000  WIFEXITED  0
+//
+// Tracing must not change any of them: stackwatch is an observer.
+
+void casesNormalTermination() {
+	runFixtureCase("B8 hello_dyn exits 0", "hello_dyn", [] {
+		return expectExited(fixture("hello_dyn"), 0);
+	});
+
+	runFixtureCase("B9 target_exit42 exits 42", "target_exit42", [] {
+		return expectExited(fixture("target_exit42"), 42);
+	});
+
+	runFixtureCase("B10 target_exit255 exits 255", "target_exit255", [] {
+		return expectExited(fixture("target_exit255"), 255);
+	});
+
+	runFixtureCase("B11 target_exit256 exits 0 (8-bit truncation)", "target_exit256", [] {
+		// Not a bug. wait(2) carries the exit code in one byte, so 256
+		// cannot be represented and arrives as 0, indistinguishable from
+		// a clean exit. Pinned so nobody "fixes" it later.
+		return expectExited(fixture("target_exit256"), 0);
+	});
+
+	runFixtureCase("B12 target_marker actually runs", "target_marker", [] {
+		// The only case that proves the target executed at all. A wait
+		// loop that mistakes the post-exec SIGTRAP for termination never
+		// resumes the child, and then B8-B11 still pass by accident
+		// because the exit code it reports happens to be right.
+		const std::filesystem::path marker =
+			std::filesystem::temp_directory_path() / "stackwatch_b12_marker";
+		std::error_code ec;
+		std::filesystem::remove(marker, ec);
+
+		// The target reads this out of its environment, which exec
+		// preserves -- no argv needed, which v1 does not support.
+		setenv("STACKWATCH_MARKER", marker.c_str(), 1);
+
+		if (!expectExited(fixture("target_marker"), 0)) {
+			return false;
+		}
+		if (!std::filesystem::is_regular_file(marker, ec)) {
+			std::printf("    target exited 0 but never wrote %s\n", marker.c_str());
+			return false;
+		}
+		std::filesystem::remove(marker, ec);
+		return true;
+	});
+}
+
+// --- C: death by signal ----------------------------------------------------
+//
+// The hard group. Under ptrace a signal aimed at the tracee is intercepted:
+// the tracer sees WIFSTOPPED with that signal while the child is still
+// ALIVE, and must re-inject it with PTRACE_CONT for the death to happen.
+// Resuming with 0 instead swallows it, the child re-executes the same
+// faulting instruction, and the loop spins forever -- so the failure mode
+// of getting this wrong is a hang, which is why every case is bounded.
+//
+// Measured un-traced in the VM on 2026-11-26 (ulimit -c 0, so no core-dump
+// bit): segv 0x000b/11, abort 0x0006/6, sigkill 0x0009/9.
+
+void casesSignalDeath() {
+	runFixtureCase("C13 target_segv dies by SIGSEGV", "target_segv", [] {
+		return expectSignaled(fixture("target_segv"), SIGSEGV);
+	});
+
+	runFixtureCase("C14 target_abort dies by SIGABRT", "target_abort", [] {
+		// abort() looks like the process choosing to stop, but it works
+		// by raising SIGABRT -- so this is a signal death, not an exit.
+		// Also what a stack-protector trip looks like in a real target.
+		return expectSignaled(fixture("target_abort"), SIGABRT);
+	});
+
+	runFixtureCase("C15 target_sigkill dies by SIGKILL", "target_sigkill", [] {
+		// The one signal a tracer cannot intercept, so this reaches
+		// WIFSIGNALED with no preceding stop. Catches a loop that reports
+		// the last signal it saw stopped rather than reading WTERMSIG
+		// fresh -- a bug C13 hides, because there both numbers are 11.
+		return expectSignaled(fixture("target_sigkill"), SIGKILL);
+	});
+
+	// C16: the same fixture as C13 on a deliberately tight budget. Asserts
+	// a property of the suite rather than of run(): a swallowed signal is
+	// reported as a timeout failure, not left to wedge CI.
+	runFixtureCase("C16 a swallowed signal fails fast, not hangs", "target_segv", [] {
+		return expectSignaled(fixture("target_segv"), SIGSEGV);
+	}, 5000);
+}
+
+// --- D: loop reuse and inherited stdio -------------------------------------
+
+void casesLoopBehaviour() {
+	runFixtureCase("D17 two sequential runs, nothing unreaped", "target_exit42", [] {
+		stackwatch::Tracer tracer(fixture("target_exit42"));
+
+		for (int i = 0; i < 2; ++i) {
+			const stackwatch::TargetStatus status = tracer.run();
+			if (status.kind != stackwatch::TargetStatus::Kind::Exited
+				|| status.exit_code != 42) {
+				std::printf("    run %d reported the wrong status\n", i + 1);
+				return false;
+			}
+		}
+		return nothingUnreaped();
+	});
+
+	runFixtureCase("D18 target writing to stdout completes", "hello_vuln", [] {
+		// hello_vuln calls puts(). The target inherits our stdout through
+		// fork and keeps it across exec, so its output lands on our
+		// terminal and nothing has to drain a pipe. Guards against a
+		// future version that plumbs stdio and then deadlocks on a full
+		// pipe buffer instead of reading it.
+		return expectExited(fixture("hello_vuln"), 0);
+	});
+}
+
 } // namespace
 
 int main() {
@@ -286,6 +456,9 @@ int main() {
 	reportFixtureInventory();
 
 	casesLaunchFailure();
+	casesNormalTermination();
+	casesSignalDeath();
+	casesLoopBehaviour();
 
 	std::printf("--- %d case(s): %d failed, %d skipped ---\n",
 		g_cases, g_failures, g_skipped);
