@@ -7,3 +7,5 @@ compile_commands.json
 .idea/
 *.swp
 worktrees/
+NOTES.md
+m0-roundup.md

@@ -1,7 +1,20 @@
 #include "tracer/tracer.h"
 
+#include <cerrno>
+#include <cstring>
 #include <stdexcept>
+#include <string>
 #include <utility>
+
+#ifdef __linux__
+#include <cstdint>
+
+#include <fcntl.h>
+#include <signal.h>
+#include <sys/ptrace.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 
 namespace stackwatch {
 
@@ -11,11 +24,240 @@ void Tracer::setBreakpoints(const std::vector<DangerousCallSite>& sites) {
 	breakpoints_ = sites;
 }
 
-void Tracer::run() {
-	// TODO(M1): fork(); child does PTRACE_TRACEME + execv(target_path_);
-	// parent waits, plants INT3 (0xCC) at each breakpoints_ address, and on
-	// SIGTRAP reads rdi/rsi/rdx via PTRACE_GETREGS to build a BreakpointHit.
-	throw std::logic_error("Tracer::run not implemented");
+#ifdef __linux__
+
+namespace {
+
+// Exit code the child uses when it never managed to become the target.
+// 127 mirrors the shell's "command not found" only so a stray value in a
+// log is recognisable; nothing branches on it. The parent tells a failed
+// launch apart structurally -- see the !saw_exec_stop branch in run().
+constexpr int kLaunchFailedExit = 127;
+
+// ptrace(2) is variadic, so its last two arguments cross the varargs ABI
+// with no conversion to the unsigned long the kernel reads. Passing a bare
+// int would push four bytes where eight are taken. Every data argument
+// goes through this so the width is explicit at the call site.
+void* asPtraceData(unsigned long value) {
+	return reinterpret_cast<void*>(static_cast<std::uintptr_t>(value));
 }
+
+// Hands the parent the errno that stopped us becoming the target, then
+// leaves. Must never return: a child that fell through would go on to run
+// the parent's wait loop as a second copy of stackwatch.
+//
+// Only async-signal-safe calls here. Between fork and exec this process has
+// a copy of the parent's heap but none of its locks, so anything that might
+// take one -- malloc, iostreams, std::string -- can deadlock outright.
+[[noreturn]] void abandonChild(int err_fd, int err) {
+	const ssize_t written = write(err_fd, &err, sizeof(err));
+	(void)written; // if even this fails there is nothing left to try
+	_exit(kLaunchFailedExit);
+}
+
+// Closes a descriptor however the scope is left. The parent's read end has
+// to survive several early throws, and one leaked fd per failed launch is
+// the same class of bug as the leaked zombie case A7 guards against.
+class FdGuard {
+public:
+	explicit FdGuard(int fd) : fd_(fd) {}
+	~FdGuard() {
+		if (fd_ >= 0) {
+			close(fd_);
+		}
+	}
+
+	FdGuard(const FdGuard&) = delete;
+	FdGuard& operator=(const FdGuard&) = delete;
+
+	int get() const { return fd_; }
+
+private:
+	int fd_;
+};
+
+// Why the target never started, read off the child's error pipe.
+std::string launchFailureReason(int err_fd) {
+	int err = 0;
+	const ssize_t n = read(err_fd, &err, sizeof(err));
+	if (n != static_cast<ssize_t>(sizeof(err))) {
+		// Nothing was written, so the write end was closed by a
+		// successful exec -- the target did start and then died before
+		// its first stop. No errno exists to name.
+		return "the target terminated before its first stop";
+	}
+	return std::strerror(err);
+}
+
+// Gives up mid-run: kills the tracee and reaps it before unwinding.
+// PTRACE_O_EXITKILL may not be set yet, and even where it is, the zombie is
+// ours to collect -- unwinding past it leaks one per failed run.
+[[noreturn]] void abortRun(pid_t child_pid, const char* what, int err) {
+	kill(child_pid, SIGKILL);
+	int discard = 0;
+	while (waitpid(child_pid, &discard, 0) == -1 && errno == EINTR) {
+	}
+	throw std::runtime_error(std::string("stackwatch: ") + what + " failed: "
+		+ std::strerror(err));
+}
+
+} // namespace
+
+TargetStatus Tracer::run() {
+	// Carries the child's errno back if it never reaches the target.
+	// O_CLOEXEC is what makes this a launch-failure channel rather than
+	// just a pipe: a successful execv closes the write end, so the parent
+	// reads EOF and learns that nothing went wrong. A failed execv still
+	// holds it open and writes the reason.
+	int err_pipe[2];
+	if (pipe2(err_pipe, O_CLOEXEC) == -1) {
+		throw std::runtime_error(std::string("stackwatch: pipe2 failed: ")
+			+ std::strerror(errno));
+	}
+
+	const pid_t child_pid = fork();
+	if (child_pid == -1) {
+		const int err = errno;
+		close(err_pipe[0]);
+		close(err_pipe[1]);
+		throw std::runtime_error(std::string("stackwatch: fork failed: ")
+			+ std::strerror(err));
+	}
+
+	if (child_pid == 0) {
+		close(err_pipe[0]);
+
+		// Traced from before its first instruction, rather than attached
+		// to afterwards: PTRACE_ATTACH races the target's startup, and
+		// the tracer has to be the direct parent in any case.
+		if (ptrace(PTRACE_TRACEME, 0, nullptr, nullptr) == -1) {
+			abandonChild(err_pipe[1], errno);
+		}
+
+		// v1 launches argument-less targets only -- see TODO.md. execv
+		// takes char* const[] for historical reasons but does not write
+		// through it, and on success this process is replaced wholesale,
+		// so casting const off our own buffer cannot be observed.
+		char* const child_argv[] = {
+			const_cast<char*>(target_path_.c_str()),
+			nullptr,
+		};
+		execv(target_path_.c_str(), child_argv);
+
+		// Reachable only because execv failed; on success it never
+		// returns at all.
+		abandonChild(err_pipe[1], errno);
+	}
+
+	// Parent. Closing our copy of the write end is what lets the read in
+	// launchFailureReason() see EOF instead of blocking forever.
+	close(err_pipe[1]);
+	const FdGuard err_read(err_pipe[0]);
+
+	// Per-run state, deliberately a local and not a Tracer member: it
+	// describes this call's progress, not anything true of the Tracer. As
+	// a member it would still be set on a second run(), the exec-stop
+	// would be misread as an ordinary trap, and PTRACE_O_EXITKILL would
+	// silently never be set on the second target -- while D17 still
+	// passed, because resuming with 0 is what that branch does anyway.
+	bool saw_exec_stop = false;
+
+	for (;;) {
+		int status = 0;
+		const pid_t waited = waitpid(child_pid, &status, 0);
+
+		if (waited == -1) {
+			// EINTR means a signal arrived in STACKWATCH while we were
+			// parked in the kernel. The target is untouched and nothing
+			// was consumed, so the retry is free and uncounted: no
+			// failure accumulates across attempts for a cap to measure.
+			if (errno == EINTR) {
+				continue;
+			}
+			// ECHILD or EINVAL. Neither is a runtime condition -- we are
+			// this pid's parent by construction and the options are a
+			// constant -- so either means a broken premise. Retrying
+			// would spin the CPU forever instead of reporting it.
+			throw std::runtime_error(std::string("stackwatch: waitpid failed: ")
+				+ std::strerror(errno));
+		}
+
+		if (WIFEXITED(status) || WIFSIGNALED(status)) {
+			// A waitpid that reports a death IS the reaping, so there is
+			// no zombie left behind the throw below. Case A7 checks it.
+			if (!saw_exec_stop) {
+				// A successful launch always stops first, having run
+				// zero instructions, so a termination before any stop
+				// means the target never started. The discriminator is
+				// "stopped vs terminated", not a sentinel exit value --
+				// which is why no target's own exit code can be
+				// mistaken for a launch failure.
+				throw std::runtime_error("stackwatch: cannot launch '" + target_path_
+					+ "': " + launchFailureReason(err_read.get()));
+			}
+
+			TargetStatus out;
+			if (WIFEXITED(status)) {
+				out.kind = TargetStatus::Kind::Exited;
+				out.exit_code = WEXITSTATUS(status);
+			} else {
+				// Read fresh from this status word rather than carried
+				// over from the stop that preceded it: SIGKILL arrives
+				// here with no preceding stop at all (case C15).
+				out.kind = TargetStatus::Kind::Signaled;
+				out.signal = WTERMSIG(status);
+			}
+			return out;
+		}
+
+		// WIFSTOPPED: alive and frozen. This can never end the loop --
+		// there is nothing to report yet, and every branch below resumes.
+		int inject = 0;
+
+		if (!saw_exec_stop) {
+			saw_exec_stop = true;
+
+			// The first stop is the exec-stop by construction: the target
+			// is fully loaded but has executed nothing, so it cannot have
+			// hit anything of ours. Recognising it is bookkeeping, not
+			// inspection. It is also the only moment we are guaranteed a
+			// stopped tracee, which PTRACE_SETOPTIONS requires.
+			//
+			// EXITKILL so a crashed or killed stackwatch cannot strand
+			// the target as a permanently stopped orphan (case D19).
+			if (ptrace(PTRACE_SETOPTIONS, child_pid, nullptr,
+					asPtraceData(PTRACE_O_EXITKILL)) == -1) {
+				abortRun(child_pid, "PTRACE_SETOPTIONS", errno);
+			}
+		} else if (WSTOPSIG(status) != SIGTRAP) {
+			// Our own traps are absorbed; the target's signals are passed
+			// through. Resuming a pending SIGSEGV with 0 would re-execute
+			// the faulting instruction forever -- a hang, not a crash.
+			// Everything else passes through because stackwatch is an
+			// observer and not a policy: swallowing SIGINT would make the
+			// target unkillable from the terminal, and swallowing
+			// SIGCHLD would break any target that waits on its own
+			// children. The one case this gets wrong is a target that
+			// raises SIGSTOP, which becomes a group-stop and ping-pongs
+			// here -- out of scope for v1, see TODO.md.
+			inject = WSTOPSIG(status);
+		}
+
+		if (ptrace(PTRACE_CONT, child_pid, nullptr, asPtraceData(inject)) == -1) {
+			abortRun(child_pid, "PTRACE_CONT", errno);
+		}
+	}
+}
+
+#else // !__linux__
+
+TargetStatus Tracer::run() {
+	// ptrace is Linux-only, and so is stackwatch (see AGENTS.md). This
+	// stub exists so the host build still links on macOS for ELF-layer
+	// work; tracer_tests is registered on Linux only.
+	throw std::runtime_error("stackwatch: tracing the target requires Linux");
+}
+
+#endif // __linux__
 
 } // namespace stackwatch

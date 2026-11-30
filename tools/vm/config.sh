@@ -32,6 +32,28 @@ VM_DISK_SIZE="${VM_DISK_SIZE:-20G}"
 VM_SSH_PORT="${VM_SSH_PORT:-2223}"
 
 # Host path shared into the guest over 9p, and the tag the guest mounts.
+#
+# Resolved from the location of the script being invoked, so running
+# tools/vm/stackwatch-vm from inside a git worktree shares that worktree
+# rather than the main checkout. Two consequences, both of which have cost
+# an hour before:
+#
+#   1. The path is baked into the qemu command line at launch. If the guest
+#      is already up it keeps whatever it was started with, and ensure_up
+#      will not notice -- so switching checkouts needs a `stop` first.
+#      GUEST_BUILD is shared between them and mounts at the same guest
+#      path, so cmake's cache will not notice either: rm -rf ~/build-vm.
+#   2. The guest's view of file ownership comes from user.virtfs.* xattrs
+#      on the host files (security_model=mapped-xattr), and cloud-init
+#      writes those once, at first boot, for whatever was shared then. A
+#      worktree created later is a different set of host files with no such
+#      xattrs, so everything appears owned by the Mac uid and the guest
+#      user cannot write -- which presents as a bare "Permission denied"
+#      from ld when a build tries to create an output file. Re-run the
+#      cloud-init pass against the new share:
+#
+#        sudo find /home/$VM_USER/stackwatch -name .git -prune -o -print0 \
+#          | sudo xargs -0r chown $VM_USER:$VM_USER
 SHARE_PATH="${SHARE_PATH:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}"
 SHARE_TAG="stackwatch"
 SHARE_MOUNT="/home/$VM_USER/stackwatch"
