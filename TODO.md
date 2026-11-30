@@ -19,9 +19,12 @@
       C13-C16 death by signal, D17-D18 loop reuse and inherited stdio
 - [x] D19 `PTRACE_O_EXITKILL` check as its own ctest entry
       (`tools/test/check-exitkill.sh`)
-- [ ] `fork()` + `PTRACE_TRACEME` + `execv()` child half
-- [ ] Parent wait loop: classify and re-inject signals, set
+- [x] `fork()` + `PTRACE_TRACEME` + `execv()` child half
+- [x] Parent wait loop: classify and re-inject signals, set
       `PTRACE_O_EXITKILL` at the post-exec stop
+
+Green in the x86-64 VM on 2026-11-30: 18/18 cases in `tracer_tests` with 0
+skipped, plus `tracer_exitkill` (D19), plus `elf_reader_tests` unchanged.
 
 ### #4: explicitly out of scope
 
