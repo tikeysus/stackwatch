@@ -72,7 +72,7 @@ std::vector<DangerousCallSite> resolveDangerousPltEntries(const ELFIO::elfio& re
 		if (type != ELFIO::R_X86_64_JUMP_SLOT) {
 			continue;
 		}
-		if (dangerous.find(symbol_name) == dangerous.end()) {
+		if (!dangerous.contains(symbol_name)) {
 			continue;
 		}
 		uint64_t plt_address = stub_base + static_cast<uint64_t>(i) * kPltEntrySize;
