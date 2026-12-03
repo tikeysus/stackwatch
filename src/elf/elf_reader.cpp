@@ -82,6 +82,20 @@ std::vector<DangerousCallSite> resolveDangerousPltEntries(const ELFIO::elfio& re
 	return sites;
 }
 
+// Virtual address of the first PT_LOAD segment. The ELF spec requires
+// loadable segments to appear in ascending vaddr order, so the first one in
+// program-header order is also the lowest -- the address the kernel's chosen
+// image base corresponds to. Returns 0 if there is no PT_LOAD, which cannot
+// happen for a binary that passed hasDynamicSegment().
+uint64_t firstLoadSegmentVaddr(const ELFIO::elfio& reader) {
+	for (const auto& segment : reader.segments) {
+		if (segment->get_type() == ELFIO::PT_LOAD) {
+			return segment->get_virtual_address();
+		}
+	}
+	return 0;
+}
+
 } // namespace
 
 ElfReader::ElfReader(std::string path) : path_(std::move(path)) {}
@@ -107,6 +121,8 @@ bool ElfReader::load() {
 	}
 
 	dangerous_sites_ = resolveDangerousPltEntries(reader);
+	position_independent_ = reader.get_type() == ELFIO::ET_DYN;
+	first_load_vaddr_ = firstLoadSegmentVaddr(reader);
 	loaded_ = true;
 	return true;
 }
@@ -117,6 +133,22 @@ std::vector<DangerousCallSite> ElfReader::findDangerousPltEntries() const {
 			"ElfReader::findDangerousPltEntries called before a successful load()");
 	}
 	return dangerous_sites_;
+}
+
+bool ElfReader::isPositionIndependent() const {
+	if (!loaded_) {
+		throw std::logic_error(
+			"ElfReader::isPositionIndependent called before a successful load()");
+	}
+	return position_independent_;
+}
+
+uint64_t ElfReader::firstLoadVaddr() const {
+	if (!loaded_) {
+		throw std::logic_error(
+			"ElfReader::firstLoadVaddr called before a successful load()");
+	}
+	return first_load_vaddr_;
 }
 
 } // namespace stackwatch
