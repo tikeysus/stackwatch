@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <cstring>
 #include <map>
 #include <set>
 #include <stdexcept>
@@ -72,11 +73,106 @@ std::map<std::string, uint64_t> resolvedSites(const std::string& fixture_name) {
 	return sites;
 }
 
+// Entry size for the rung-1 layout invariants below. Deliberately a second,
+// independent copy of elf_reader.cpp's kPltEntrySize: a test that imported the
+// constant under test would still pass if that constant were wrong.
+constexpr uint64_t kPltEntryBytes = 16;
+
 // The hello_vuln family needs an x86-64 Linux toolchain to produce, so every
 // case using it is skipped rather than failed when the binary or its oracle
 // is missing.
 bool vulnFixtureReady(const std::string& binary) {
 	return fixtureExists(binary) && fixtureExists(binary + ".plt.expected");
+}
+
+// --- Rung-2/3 helpers: cross-check a resolved stub against the binary's own
+// bytes, independently of objdump and of ElfReader's arithmetic.
+
+const ELFIO::section* sectionNamed(const ELFIO::elfio& elf, const char* name) {
+	return elf.sections[name];
+}
+
+// Number of 16-byte entries in a section, or 0 if it is absent.
+uint64_t entryCount(const ELFIO::elfio& elf, const char* name) {
+	const ELFIO::section* sec = sectionNamed(elf, name);
+	return sec == nullptr ? 0 : sec->get_size() / kPltEntryBytes;
+}
+
+uint64_t jumpSlotCount(const ELFIO::elfio& elf) {
+	const ELFIO::section* relplt = elf.sections[".rela.plt"];
+	if (relplt == nullptr) {
+		return 0;
+	}
+	ELFIO::relocation_section_accessor rela(elf, const_cast<ELFIO::section*>(relplt));
+	uint64_t count = 0;
+	for (ELFIO::Elf_Xword i = 0; i < rela.get_entries_num(); ++i) {
+		ELFIO::Elf64_Addr offset = 0;
+		ELFIO::Elf64_Addr value = 0;
+		std::string name;
+		unsigned type = 0;
+		ELFIO::Elf_Sxword addend = 0;
+		ELFIO::Elf_Sxword calc = 0;
+		if (rela.get_entry(i, offset, value, name, type, addend, calc)
+			&& type == ELFIO::R_X86_64_JUMP_SLOT) {
+			++count;
+		}
+	}
+	return count;
+}
+
+// symbol -> r_offset: the GOT slot each JUMP_SLOT relocation patches.
+std::map<std::string, uint64_t> jumpSlotTargets(const ELFIO::elfio& elf) {
+	std::map<std::string, uint64_t> slots;
+	const ELFIO::section* relplt = elf.sections[".rela.plt"];
+	if (relplt == nullptr) {
+		return slots;
+	}
+	ELFIO::relocation_section_accessor rela(elf, const_cast<ELFIO::section*>(relplt));
+	for (ELFIO::Elf_Xword i = 0; i < rela.get_entries_num(); ++i) {
+		ELFIO::Elf64_Addr offset = 0;
+		ELFIO::Elf64_Addr value = 0;
+		std::string name;
+		unsigned type = 0;
+		ELFIO::Elf_Sxword addend = 0;
+		ELFIO::Elf_Sxword calc = 0;
+		if (rela.get_entry(i, offset, value, name, type, addend, calc)
+			&& type == ELFIO::R_X86_64_JUMP_SLOT) {
+			slots[name] = offset;
+		}
+	}
+	return slots;
+}
+
+// Decodes the GOT slot a PLT stub jumps through, by reading the stub's own
+// instruction bytes: an optional 4-byte endbr64, then ff 25 <disp32>, which
+// is a rip-relative indirect jmp whose target is (end of insn) + disp32.
+// Returns 0 if the stub does not have that shape.
+uint64_t stubGotTarget(const ELFIO::elfio& elf, uint64_t stub) {
+	for (unsigned int i = 0; i < elf.sections.size(); ++i) {
+		const ELFIO::section* sec = elf.sections[i];
+		const uint64_t low = sec->get_address();
+		if (low == 0 || stub < low || stub >= low + sec->get_size()) {
+			continue;
+		}
+		const char* data = sec->get_data();
+		if (data == nullptr) {
+			return 0;
+		}
+		const unsigned char* bytes =
+			reinterpret_cast<const unsigned char*>(data) + (stub - low);
+		uint64_t off = 0;
+		if (bytes[0] == 0xf3 && bytes[1] == 0x0f && bytes[2] == 0x1e && bytes[3] == 0xfa) {
+			off = 4; // endbr64, present on CET stubs only
+		}
+		if (bytes[off] != 0xff || bytes[off + 1] != 0x25) {
+			return 0;
+		}
+		int32_t disp = 0;
+		std::memcpy(&disp, bytes + off + 2, sizeof(disp));
+		// rip points at the next instruction: 2 opcode bytes + 4 disp bytes.
+		return stub + off + 6 + static_cast<uint64_t>(static_cast<int64_t>(disp));
+	}
+	return 0;
 }
 
 } // namespace
@@ -264,6 +360,189 @@ int main() {
 		const bool loaded = reader.load();
 		check(loaded && reader.findDangerousPltEntries().empty(),
 			"binary with no .rela.plt resolves to empty");
+	}
+
+	// 24. PLT0 is skipped. On the single-.plt layout the first 16 bytes of
+	// .plt are the resolver header, not a stub, so no resolved address may
+	// fall inside them. Case 22 cannot catch this: an implementation that
+	// forgot the skip lands one entry low but still inside the section.
+	if (!vulnFixtureReady("hello_vuln_nocet")) {
+		skip("non-CET addresses skip the PLT0 header", "fixture not built");
+	} else {
+		ELFIO::elfio elf;
+		bool skips_header = elf.load(fixture("hello_vuln_nocet"));
+		const ELFIO::section* plt = skips_header ? elf.sections[".plt"] : nullptr;
+		skips_header = plt != nullptr;
+		if (skips_header) {
+			const uint64_t first_stub = plt->get_address() + kPltEntryBytes;
+			const std::map<std::string, uint64_t> sites = resolvedSites("hello_vuln_nocet");
+			skips_header = !sites.empty();
+			for (const auto& entry : sites) {
+				if (entry.second < first_stub) {
+					skips_header = false;
+				}
+			}
+		}
+		check(skips_header, "non-CET addresses skip the PLT0 header");
+	}
+
+	// 25. Entry stride. Every resolved address sits on a 16-byte boundary
+	// measured from the first stub, so .rela.plt index i maps onto exactly
+	// one entry. A wrong entry size passes case 24 but fails here.
+	if (!vulnFixtureReady("hello_vuln_nocet")) {
+		skip("non-CET addresses land on entry boundaries", "fixture not built");
+	} else {
+		ELFIO::elfio elf;
+		bool aligned = elf.load(fixture("hello_vuln_nocet"));
+		const ELFIO::section* plt = aligned ? elf.sections[".plt"] : nullptr;
+		aligned = plt != nullptr;
+		if (aligned) {
+			const uint64_t first_stub = plt->get_address() + kPltEntryBytes;
+			const std::map<std::string, uint64_t> sites = resolvedSites("hello_vuln_nocet");
+			aligned = !sites.empty();
+			for (const auto& entry : sites) {
+				if ((entry.second - first_stub) % kPltEntryBytes != 0) {
+					aligned = false;
+				}
+			}
+		}
+		check(aligned, "non-CET addresses land on entry boundaries");
+	}
+
+	// 26. .plt.sec carries no resolver header. One entry per JUMP_SLOT in
+	// .plt.sec, and exactly one extra in .plt -- PLT0. This is the fixture-
+	// shape assumption firstPltStubAddress() is built on, so it is asserted
+	// rather than assumed: a toolchain change that reintroduced a header
+	// would otherwise shift every CET address by one entry undetected.
+	if (!fixtureExists("hello_vuln")) {
+		skip(".plt.sec has no header entry", "fixture not built");
+	} else {
+		ELFIO::elfio elf;
+		bool shaped = elf.load(fixture("hello_vuln"));
+		if (shaped) {
+			const uint64_t slots = jumpSlotCount(elf);
+			shaped = slots > 0
+				&& entryCount(elf, ".plt.sec") == slots
+				&& entryCount(elf, ".plt") == slots + 1;
+		}
+		check(shaped, ".plt.sec has no header entry");
+	}
+
+	// 27. Section selection. On a binary carrying both arrays, every resolved
+	// address lies in .plt.sec and none in .plt -- .plt.sec is what call
+	// sites target, so a breakpoint in .plt would fire on the first call per
+	// function and never again.
+	if (!vulnFixtureReady("hello_vuln")) {
+		skip("CET addresses come from .plt.sec, not .plt", "fixture not built");
+	} else {
+		ELFIO::elfio elf;
+		bool from_sec = elf.load(fixture("hello_vuln"));
+		const ELFIO::section* plt_sec = from_sec ? sectionNamed(elf, ".plt.sec") : nullptr;
+		const ELFIO::section* plt = from_sec ? sectionNamed(elf, ".plt") : nullptr;
+		from_sec = plt_sec != nullptr && plt != nullptr;
+		if (from_sec) {
+			const std::map<std::string, uint64_t> sites = resolvedSites("hello_vuln");
+			from_sec = !sites.empty();
+			for (const auto& entry : sites) {
+				const bool in_sec = entry.second >= plt_sec->get_address()
+					&& entry.second < plt_sec->get_address() + plt_sec->get_size();
+				const bool in_plt = entry.second >= plt->get_address()
+					&& entry.second < plt->get_address() + plt->get_size();
+				if (!in_sec || in_plt) {
+					from_sec = false;
+				}
+			}
+		}
+		check(from_sec, "CET addresses come from .plt.sec, not .plt");
+	}
+
+	// 28. Index correspondence, checked against the stub's own bytes. Each
+	// resolved stub is decoded and its rip-relative jmp target compared with
+	// the r_offset of the JUMP_SLOT relocation for that same symbol. This is
+	// the invariant behind base + i*entry_size: stub i must jump through the
+	// GOT slot that relocation i patches. An off-by-one in the index passes
+	// the bounds and alignment cases but lands on another function's slot.
+	for (const char* binary : {"hello_vuln", "hello_vuln_nocet", "hello_vuln_nopie"}) {
+		const std::string name = std::string(binary) + ": stub jumps through its own GOT slot";
+		if (!vulnFixtureReady(binary)) {
+			skip(name, "fixture not built");
+			continue;
+		}
+		ELFIO::elfio elf;
+		bool matched = elf.load(fixture(binary));
+		if (matched) {
+			const std::map<std::string, uint64_t> slots = jumpSlotTargets(elf);
+			const std::map<std::string, uint64_t> sites = resolvedSites(binary);
+			matched = !sites.empty();
+			for (const auto& entry : sites) {
+				const auto slot = slots.find(entry.first);
+				if (slot == slots.end()
+					|| stubGotTarget(elf, entry.second) != slot->second) {
+					matched = false;
+				}
+			}
+		}
+		check(matched, name);
+	}
+
+	// 29. ET_EXEC binary resolves to the link-time addresses objdump reports,
+	// unbiased. Issue #5 AC 4: translation to runtime addresses belongs to
+	// Tracer, so ElfReader must keep reporting the raw file values here --
+	// 0x401030 and friends, not 0x1030 and not anything bias-adjusted.
+	if (!vulnFixtureReady("hello_vuln_nopie")) {
+		skip("non-PIE fixture matches objdump .plt addresses", "fixture not built");
+	} else {
+		const std::map<std::string, uint64_t> expected =
+			readOracle("hello_vuln_nopie.plt.expected");
+		check(!expected.empty() && resolvedSites("hello_vuln_nopie") == expected,
+			"non-PIE fixture matches objdump .plt addresses");
+	}
+
+	// 30. The two ELF facts Tracer's bias formula needs. Asserted here
+	// rather than in tracer_bias_tests because neither one involves ptrace:
+	// with this case green, a wrong bias there is isolated to the /proc
+	// side. 0x400000 is the linker's default text base for non-PIE
+	// x86-64, read from readelf -lW, not a convention assumed here.
+	if (!fixtureExists("hello_vuln") || !fixtureExists("hello_vuln_nopie")) {
+		skip("ELF reports e_type and first LOAD vaddr", "fixture not built");
+	} else {
+		stackwatch::ElfReader pie(fixture("hello_vuln"));
+		stackwatch::ElfReader nopie(fixture("hello_vuln_nopie"));
+		const bool loaded = pie.load() && nopie.load();
+		check(loaded
+				&& pie.isPositionIndependent()
+				&& pie.firstLoadVaddr() == 0
+				&& !nopie.isPositionIndependent()
+				&& nopie.firstLoadVaddr() == 0x400000,
+			"ELF reports e_type and first LOAD vaddr");
+	}
+
+	// 31. Neither accessor may answer before a successful load(). Returning
+	// a default would be worse than throwing: "not position independent,
+	// first LOAD at 0" is indistinguishable from a real answer for an
+	// ET_EXEC binary, so a caller that skipped load() would silently get a
+	// bias of 0 and plant breakpoints at link-time addresses.
+	{
+		stackwatch::ElfReader reader(fixture("hello_dyn"));
+		bool threw = false;
+		try {
+			reader.isPositionIndependent();
+		} catch (const std::logic_error&) {
+			threw = true;
+		}
+		check(threw, "isPositionIndependent() before load() throws");
+	}
+
+	// 32. Same precondition on the other accessor.
+	{
+		stackwatch::ElfReader reader(fixture("hello_dyn"));
+		bool threw = false;
+		try {
+			reader.firstLoadVaddr();
+		} catch (const std::logic_error&) {
+			threw = true;
+		}
+		check(threw, "firstLoadVaddr() before load() throws");
 	}
 
 	if (g_skipped > 0) {
