@@ -30,8 +30,10 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 #include <signal.h>
+#include <sys/ptrace.h>
 #include <sys/personality.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -137,45 +139,32 @@ bool mappingContains(pid_t pid, uint64_t address, const std::string& perms_conta
 	return false;
 }
 
-// Launches `path` stopped at its own entry, so /proc/<pid>/maps can be read
-// while the image is mapped. Uses a raise(SIGSTOP) in the child after exec
-// is impossible without cooperation from the target, so instead the child
-// is stopped by SIGSTOP sent from the parent immediately after exec, and the
-// parent waits for the stop. Returns 0 on failure.
+// Launches `path` and leaves it stopped at the post-exec SIGTRAP, with the
+// new image mapped and nothing of the target's own code run yet. Uses
+// PTRACE_TRACEME for the same reason Tracer does: the stop is guaranteed by
+// the kernel at exec, with no race against a fixture that would otherwise
+// run to completion before we could read its maps. Returns 0 on failure.
 pid_t launchStopped(const std::string& path) {
 	const pid_t pid = fork();
 	if (pid < 0) {
 		return 0;
 	}
 	if (pid == 0) {
-		raise(SIGSTOP); // parent continues us once it is ready to watch
+		if (ptrace(PTRACE_TRACEME, 0, nullptr, nullptr) < 0) {
+			_exit(127);
+		}
 		execl(path.c_str(), path.c_str(), static_cast<char*>(nullptr));
 		_exit(127);
 	}
 	int status = 0;
-	if (waitpid(pid, &status, WUNTRACED) < 0 || !WIFSTOPPED(status)) {
+	if (waitpid(pid, &status, 0) < 0 || !WIFSTOPPED(status)) {
 		return 0;
 	}
-	// Let it exec, then stop it again so the new image is mapped and still
-	// inspectable. SIGSTOP after exec cannot race the exec itself: the
-	// target blocks on the stop before any of its own code runs only if we
-	// stop it again, so poll maps until the path appears.
-	kill(pid, SIGCONT);
-	for (int i = 0; i < 2000; ++i) {
-		uint64_t base = 0;
-		if (imageBase(pid, path, &base)) {
-			kill(pid, SIGSTOP);
-			int stopped = 0;
-			waitpid(pid, &stopped, WUNTRACED);
-			return pid;
-		}
-		usleep(1000);
-	}
-	kill(pid, SIGKILL);
-	waitpid(pid, &status, 0);
-	return 0;
+	return pid;
 }
 
+// Kills a traced, stopped child and reaps it. SIGKILL rather than
+// PTRACE_KILL: the latter only takes effect once the tracee is resumed.
 void reap(pid_t pid) {
 	if (pid <= 0) {
 		return;
@@ -193,6 +182,10 @@ uint64_t biasOf(const std::string& fixture_name) {
 }
 
 // --- AC 1 and AC 3: the bias itself -----------------------------------------
+//
+// The ELF half of the formula -- e_type and the first PT_LOAD vaddr -- is
+// covered by elf_reader_tests cases 30-32, which need no ptrace. A failure
+// here with those green isolates the fault to the /proc side.
 
 void casesBiasValue() {
 	// B1. PIE target: the bias is nonzero. The weakest possible form of
@@ -225,22 +218,6 @@ void casesBiasValue() {
 		check(biasOf("hello_vuln_nopie") == 0, "B3 non-PIE target reports a zero bias");
 	}
 
-	// B4. The two ELF facts the formula needs are reported correctly, so a
-	// failure in B1-B3 can be attributed to either the file side or the
-	// /proc side rather than to "the bias is wrong".
-	if (!fixtureExists("hello_vuln") || !fixtureExists("hello_vuln_nopie")) {
-		skip("B4 ElfReader reports e_type and first LOAD vaddr", "fixture not built");
-	} else {
-		stackwatch::ElfReader pie(fixture("hello_vuln"));
-		stackwatch::ElfReader nopie(fixture("hello_vuln_nopie"));
-		const bool loaded = pie.load() && nopie.load();
-		check(loaded
-				&& pie.isPositionIndependent()
-				&& pie.firstLoadVaddr() == 0
-				&& !nopie.isPositionIndependent()
-				&& nopie.firstLoadVaddr() == 0x400000,
-			"B4 ElfReader reports e_type and first LOAD vaddr");
-	}
 }
 
 // --- AC 2: agreement with /proc/<pid>/maps ----------------------------------
