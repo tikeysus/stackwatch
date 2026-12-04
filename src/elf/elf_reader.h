@@ -47,12 +47,23 @@ public:
 	// 0x400000 for a typical non-PIE x86-64 one.
 	uint64_t firstLoadVaddr() const;
 
+	// Link-time virtual address of the entry point (e_entry): the address
+	// the kernel sets RIP to at execve. Tracer's bias formula is
+	// bias = AT_ENTRY - entryPoint(), measured at the post-exec stop --
+	// the entry point is only a landmark there, never written to.
+	//
+	// 0 for a shared object, which has no entry point. That is real data,
+	// not an "unset" marker; the precondition above is what distinguishes
+	// the two.
+	uint64_t entryPoint() const;
+
 private:
 	std::string path_;
 	bool loaded_ = false;
 	std::vector<DangerousCallSite> dangerous_sites_;
 	bool position_independent_ = false;
 	uint64_t first_load_vaddr_ = 0;
+	uint64_t entry_point_ = 0;
 };
 
 } // namespace stackwatch

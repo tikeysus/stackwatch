@@ -123,6 +123,7 @@ bool ElfReader::load() {
 	dangerous_sites_ = resolveDangerousPltEntries(reader);
 	position_independent_ = reader.get_type() == ELFIO::ET_DYN;
 	first_load_vaddr_ = firstLoadSegmentVaddr(reader);
+	entry_point_ = reader.get_entry();
 	loaded_ = true;
 	return true;
 }
@@ -149,6 +150,14 @@ uint64_t ElfReader::firstLoadVaddr() const {
 			"ElfReader::firstLoadVaddr called before a successful load()");
 	}
 	return first_load_vaddr_;
+}
+
+uint64_t ElfReader::entryPoint() const {
+	if (!loaded_) {
+		throw std::logic_error(
+			"ElfReader::entryPoint called before a successful load()");
+	}
+	return entry_point_;
 }
 
 } // namespace stackwatch
