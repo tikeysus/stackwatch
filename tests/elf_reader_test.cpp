@@ -545,6 +545,51 @@ int main() {
 		check(threw, "firstLoadVaddr() before load() throws");
 	}
 
+	// 33. The link-time half of the AT_ENTRY bias formula: bias =
+	// AT_ENTRY - entryPoint(). Exact values rather than "nonzero", because
+	// the whole point is that ElfReader reports the raw file value --
+	// 0x401090 for the non-PIE build, not 0x1090 and nothing bias-adjusted.
+	// Read from readelf -hW.
+	if (!fixtureExists("hello_vuln") || !fixtureExists("hello_vuln_nopie")) {
+		skip("ELF reports the link-time entry point", "fixture not built");
+	} else {
+		stackwatch::ElfReader pie(fixture("hello_vuln"));
+		stackwatch::ElfReader nopie(fixture("hello_vuln_nopie"));
+		const bool loaded = pie.load() && nopie.load();
+		check(loaded
+				&& pie.entryPoint() == 0x1100
+				&& nopie.entryPoint() == 0x401090,
+			"ELF reports the link-time entry point");
+	}
+
+	// 34. Same precondition as 31 and 32, load-bearing for the same reason:
+	// a silent 0 from an unloaded reader would make Tracer compute
+	// bias = AT_ENTRY - 0, i.e. the runtime entry address itself, and plant
+	// breakpoints a whole image away.
+	{
+		stackwatch::ElfReader reader(fixture("hello_dyn"));
+		bool threw = false;
+		try {
+			reader.entryPoint();
+		} catch (const std::logic_error&) {
+			threw = true;
+		}
+		check(threw, "entryPoint() before load() throws");
+	}
+
+	// 35. A shared object has no entry point, and 0 is its honest answer --
+	// not a sentinel for "unloaded", which 34 covers. Pins that the two stay
+	// distinguishable: Tracer must not read entryPoint() == 0 as an error,
+	// and does not have to, because exec'ing an interpreter-less .so fails at
+	// launch long before the bias is computed.
+	if (!fixtureExists("libhello.so")) {
+		skip("a shared object reports entry point 0", "fixture not built");
+	} else {
+		stackwatch::ElfReader lib(fixture("libhello.so"));
+		check(lib.load() && lib.entryPoint() == 0,
+			"a shared object reports entry point 0");
+	}
+
 	if (g_skipped > 0) {
 		std::printf(
 			"\n%d case(s) skipped: run tools/fixtures/build-vuln-fixtures.sh\n"
