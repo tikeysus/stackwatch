@@ -9,6 +9,7 @@
 #ifdef __linux__
 #include <cstdint>
 
+#include <elf.h>
 #include <fcntl.h>
 #include <signal.h>
 #include <sys/ptrace.h>
@@ -76,6 +77,61 @@ private:
 	int fd_;
 };
 
+// read(2) until the buffer is full. A read from /proc is not obliged to
+// hand over everything in one go, and a short read mid-pair would
+// resynchronise the auxv scan onto the wrong eight bytes -- every "type"
+// from then on would really be a value.
+bool readExactly(int fd, void* buf, std::size_t len) {
+	auto* out = static_cast<unsigned char*>(buf);
+	std::size_t done = 0;
+	while (done < len) {
+		const ssize_t n = read(fd, out + done, len - done);
+		if (n == -1) {
+			if (errno == EINTR) {
+				continue;
+			}
+			return false;
+		}
+		if (n == 0) {
+			return false; // ran out before AT_NULL: malformed auxv
+		}
+		done += static_cast<std::size_t>(n);
+	}
+	return true;
+}
+
+// Runtime address of the target's entry point, from the auxiliary vector
+// the kernel pushed at execve: a flat array of (type, value) pairs ending
+// in an AT_NULL type. Only valid while the process is alive, hence the call
+// at the exec-stop.
+//
+// AT_ENTRY (9), emphatically not AT_BASE (7). AT_BASE is where the dynamic
+// loader was mapped, so it would yield a confident bias pointing into
+// ld.so's neighbourhood -- a wrong answer that pokes successfully and never
+// fires.
+bool auxvEntryPoint(pid_t pid, uint64_t* entry) {
+	const std::string path = "/proc/" + std::to_string(pid) + "/auxv";
+	const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+	if (fd == -1) {
+		return false;
+	}
+	const FdGuard guard(fd);
+
+	for (;;) {
+		Elf64_auxv_t pair;
+		if (!readExactly(guard.get(), &pair, sizeof(pair))) {
+			return false;
+		}
+		if (pair.a_type == AT_NULL) {
+			return false;
+		}
+		if (pair.a_type == AT_ENTRY) {
+			*entry = pair.a_un.a_val;
+			return true;
+		}
+	}
+}
+
 // Why the target never started, read off the child's error pipe.
 std::string launchFailureReason(int err_fd) {
 	int err = 0;
@@ -104,6 +160,12 @@ std::string launchFailureReason(int err_fd) {
 } // namespace
 
 TargetStatus Tracer::run() {
+	// Nothing measured yet. Reset before the fork rather than after a
+	// successful stop, so a run that throws cannot leave the previous run's
+	// bias readable (case B8).
+	load_bias_ = 0;
+	has_load_bias_ = false;
+
 	// Carries the child's errno back if it never reaches the target.
 	// O_CLOEXEC is what makes this a launch-failure channel rather than
 	// just a pipe: a successful execv closes the write end, so the parent
@@ -229,6 +291,36 @@ TargetStatus Tracer::run() {
 					asPtraceData(PTRACE_O_EXITKILL)) == -1) {
 				abortRun(child_pid, "PTRACE_SETOPTIONS", errno);
 			}
+
+			// The bias has to be measured here and nowhere later: this is
+			// the only moment the image is mapped, /proc/<pid>/ still
+			// exists, and nothing of the target has run. By the time run()
+			// returns, the process is gone and so is its auxv.
+			uint64_t runtime_entry = 0;
+			if (!auxvEntryPoint(child_pid, &runtime_entry)) {
+				// Our own stopped child, same uid, and we are its tracer,
+				// so a failure here is a broken premise rather than a
+				// runtime condition. Reported, not swallowed: a silently
+				// absent bias becomes an unplantable breakpoint in #6 and
+				// then a clean bill of health for a vulnerable binary.
+				abortRun(child_pid, "reading /proc/<pid>/auxv", errno);
+			}
+
+			// Parsed here rather than handed in, because Tracer's contract
+			// is a path (see the constructor). A parse failure leaves the
+			// bias unavailable and the run going: policing what counts as
+			// a supported target belongs to the ELF layer and main.cpp,
+			// not to the tracer, which is an observer.
+			ElfReader reader(target_path_);
+			if (reader.load()) {
+				// Unsigned subtraction, and deliberately not clamped: for
+				// ET_EXEC the two are equal and this is 0, which is AC 3.
+				// A negative result would mean the kernel placed the image
+				// below its link-time address, which it has no reason to
+				// do for either e_type.
+				load_bias_ = runtime_entry - reader.entryPoint();
+				has_load_bias_ = true;
+			}
 		} else if (WSTOPSIG(status) != SIGTRAP) {
 			// Our own traps are absorbed; the target's signals are passed
 			// through. Resuming a pending SIGSEGV with 0 would re-execute
@@ -259,5 +351,15 @@ TargetStatus Tracer::run() {
 }
 
 #endif // __linux__
+
+// Outside the platform split: it only reads members, and the header
+// declares it unconditionally so the macOS build still links.
+uint64_t Tracer::loadBias() const {
+	if (!has_load_bias_) {
+		throw std::logic_error(
+			"Tracer::loadBias called before a run() that measured one");
+	}
+	return load_bias_;
+}
 
 } // namespace stackwatch

@@ -51,9 +51,34 @@ public:
 	// zombie per failed launch, which a batch run would accumulate.
 	TargetStatus run();
 
+	// How far the kernel shifted the target's image from the addresses the
+	// linker wrote, for the most recent run(): the one number that turns
+	// every link-time plt_address from ElfReader into the runtime address a
+	// breakpoint can be planted at.
+	//
+	//     runtime_address = loadBias() + link_time_address
+	//
+	// Measured at the entry point during the post-exec stop, where the
+	// runtime value is AT_ENTRY in /proc/<pid>/auxv and the link-time one is
+	// ElfReader::entryPoint(). 0 for an ET_EXEC target, which the kernel
+	// loads exactly where it asked to be.
+	//
+	// Precondition: a run() that reached the exec-stop and whose target
+	// parsed as an ELF. Throws std::logic_error otherwise, rather than
+	// returning 0 -- 0 is a real, common answer here, so a caller that
+	// skipped run() would get a plausible bias and plant its breakpoints at
+	// link-time addresses, which is the exact bug issue #5 exists to fix.
+	uint64_t loadBias() const;
+
 private:
 	std::string target_path_;
 	std::vector<DangerousCallSite> breakpoints_;
+
+	// Per-run, reset at the top of every run(): a second run of the same
+	// PIE target lands at a different base, so a stale bias is worse than
+	// none.
+	uint64_t load_bias_ = 0;
+	bool has_load_bias_ = false;
 };
 
 } // namespace stackwatch
