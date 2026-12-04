@@ -27,6 +27,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -174,11 +175,24 @@ void reap(pid_t pid) {
 	waitpid(pid, &status, 0);
 }
 
-// Runs a fixture under Tracer to completion and returns its reported bias.
-uint64_t biasOf(const std::string& fixture_name) {
-	stackwatch::Tracer tracer(fixture(fixture_name));
-	tracer.run();
-	return tracer.loadBias();
+// Runs a fixture under Tracer to completion and returns its reported bias,
+// or nothing if the run never got that far.
+//
+// The catch is not politeness: run() throws on a launch failure, and an
+// escaping exception terminates the whole binary, so one unrunnable fixture
+// would cost every case its result and print no case names at all -- which
+// is exactly how the mode-644 fixtures presented in CI. Returning an empty
+// optional rather than 0 because 0 is a real, correct bias for a non-PIE
+// target: B3 would have passed on a launch that never happened.
+std::optional<uint64_t> biasOf(const std::string& fixture_name) {
+	try {
+		stackwatch::Tracer tracer(fixture(fixture_name));
+		tracer.run();
+		return tracer.loadBias();
+	} catch (const std::exception& e) {
+		std::printf("    %s: %s\n", fixture_name.c_str(), e.what());
+		return std::nullopt;
+	}
 }
 
 // --- AC 1 and AC 3: the bias itself -----------------------------------------
@@ -195,7 +209,8 @@ void casesBiasValue() {
 	if (!fixtureExists("hello_vuln")) {
 		skip("B1 PIE target reports a nonzero bias", "fixture not built");
 	} else {
-		check(biasOf("hello_vuln") != 0, "B1 PIE target reports a nonzero bias");
+		const std::optional<uint64_t> bias = biasOf("hello_vuln");
+		check(bias.has_value() && *bias != 0, "B1 PIE target reports a nonzero bias");
 	}
 
 	// B2. PIE target: the bias is page-aligned. The kernel mmaps segments on
@@ -204,7 +219,8 @@ void casesBiasValue() {
 	if (!fixtureExists("hello_vuln")) {
 		skip("B2 PIE bias is page-aligned", "fixture not built");
 	} else {
-		check(biasOf("hello_vuln") % kPageSize == 0, "B2 PIE bias is page-aligned");
+		const std::optional<uint64_t> bias = biasOf("hello_vuln");
+		check(bias.has_value() && *bias % kPageSize == 0, "B2 PIE bias is page-aligned");
 	}
 
 	// B3. ET_EXEC target: the bias is exactly 0. AC 3. The fixture is
@@ -215,7 +231,8 @@ void casesBiasValue() {
 	if (!fixtureExists("hello_vuln_nopie")) {
 		skip("B3 non-PIE target reports a zero bias", "fixture not built");
 	} else {
-		check(biasOf("hello_vuln_nopie") == 0, "B3 non-PIE target reports a zero bias");
+		const std::optional<uint64_t> bias = biasOf("hello_vuln_nopie");
+		check(bias.has_value() && *bias == 0, "B3 non-PIE target reports a zero bias");
 	}
 
 }
@@ -234,7 +251,8 @@ void casesMapsAgreement() {
 		uint64_t observed = 0;
 		const bool read = pid > 0 && imageBase(pid, fixture("hello_vuln"), &observed);
 		reap(pid);
-		check(read && observed != 0 && biasOf("hello_vuln") == observed,
+		const std::optional<uint64_t> bias = biasOf("hello_vuln");
+		check(read && observed != 0 && bias.has_value() && *bias == observed,
 			"B5 PIE bias equals the image base in /proc/<pid>/maps");
 	}
 
@@ -304,10 +322,12 @@ void casesPerProcess() {
 	}
 	const int previous = personality(0xffffffff);
 	personality(static_cast<unsigned long>(previous) & ~ADDR_NO_RANDOMIZE);
-	const uint64_t first = biasOf("hello_vuln");
-	const uint64_t second = biasOf("hello_vuln");
+	const std::optional<uint64_t> first = biasOf("hello_vuln");
+	const std::optional<uint64_t> second = biasOf("hello_vuln");
 	personality(static_cast<unsigned long>(previous));
-	check(first != 0 && second != 0 && first != second, "B8 each run reads its own bias");
+	check(first.has_value() && second.has_value() && *first != 0 && *second != 0
+			&& *first != *second,
+		"B8 each run reads its own bias");
 }
 
 // --- Preconditions ----------------------------------------------------------
