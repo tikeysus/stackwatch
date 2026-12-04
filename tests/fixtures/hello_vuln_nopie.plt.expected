@@ -1,0 +1,4 @@
+memcpy 0x401060
+sprintf 0x401080
+strcat 0x401070
+strcpy 0x401030

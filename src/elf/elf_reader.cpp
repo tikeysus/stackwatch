@@ -72,7 +72,7 @@ std::vector<DangerousCallSite> resolveDangerousPltEntries(const ELFIO::elfio& re
 		if (type != ELFIO::R_X86_64_JUMP_SLOT) {
 			continue;
 		}
-		if (dangerous.find(symbol_name) == dangerous.end()) {
+		if (!dangerous.contains(symbol_name)) {
 			continue;
 		}
 		uint64_t plt_address = stub_base + static_cast<uint64_t>(i) * kPltEntrySize;
@@ -80,6 +80,20 @@ std::vector<DangerousCallSite> resolveDangerousPltEntries(const ELFIO::elfio& re
 	}
 
 	return sites;
+}
+
+// Virtual address of the first PT_LOAD segment. The ELF spec requires
+// loadable segments to appear in ascending vaddr order, so the first one in
+// program-header order is also the lowest -- the address the kernel's chosen
+// image base corresponds to. Returns 0 if there is no PT_LOAD, which cannot
+// happen for a binary that passed hasDynamicSegment().
+uint64_t firstLoadSegmentVaddr(const ELFIO::elfio& reader) {
+	for (const auto& segment : reader.segments) {
+		if (segment->get_type() == ELFIO::PT_LOAD) {
+			return segment->get_virtual_address();
+		}
+	}
+	return 0;
 }
 
 } // namespace
@@ -107,6 +121,9 @@ bool ElfReader::load() {
 	}
 
 	dangerous_sites_ = resolveDangerousPltEntries(reader);
+	position_independent_ = reader.get_type() == ELFIO::ET_DYN;
+	first_load_vaddr_ = firstLoadSegmentVaddr(reader);
+	entry_point_ = reader.get_entry();
 	loaded_ = true;
 	return true;
 }
@@ -117,6 +134,30 @@ std::vector<DangerousCallSite> ElfReader::findDangerousPltEntries() const {
 			"ElfReader::findDangerousPltEntries called before a successful load()");
 	}
 	return dangerous_sites_;
+}
+
+bool ElfReader::isPositionIndependent() const {
+	if (!loaded_) {
+		throw std::logic_error(
+			"ElfReader::isPositionIndependent called before a successful load()");
+	}
+	return position_independent_;
+}
+
+uint64_t ElfReader::firstLoadVaddr() const {
+	if (!loaded_) {
+		throw std::logic_error(
+			"ElfReader::firstLoadVaddr called before a successful load()");
+	}
+	return first_load_vaddr_;
+}
+
+uint64_t ElfReader::entryPoint() const {
+	if (!loaded_) {
+		throw std::logic_error(
+			"ElfReader::entryPoint called before a successful load()");
+	}
+	return entry_point_;
 }
 
 } // namespace stackwatch

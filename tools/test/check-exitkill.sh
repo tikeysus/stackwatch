@@ -45,8 +45,22 @@ children_of() {
 	done
 }
 
+# Whether a pid names a process that is still running. Not just kill -0:
+# that succeeds for a zombie too, because the pid stays allocated until
+# someone reaps it. EXITKILL does kill the tracee, but the corpse is then
+# reparented to pid 1 -- and in a container whose pid 1 is not an init that
+# reaps orphans, as in the CI job, nothing ever collects it and kill -0 goes
+# on answering yes for the full 5s window. That read as "the tracee outlived
+# the tracer", which is the opposite of what happened.
+#
+# The state field is the first token after the last ')' in /proc/<pid>/stat,
+# found that way because a comm can itself contain spaces and parentheses.
 alive() {
-	kill -0 "$1" 2>/dev/null
+	kill -0 "$1" 2>/dev/null || return 1
+	state=$(sed -n 's/.*) \([A-Za-z]\).*/\1/p' "/proc/$1/stat" 2>/dev/null)
+	# Unreadable means it exited between the two checks.
+	[ -n "$state" ] || return 1
+	[ "$state" != "Z" ]
 }
 
 cleanup() {
