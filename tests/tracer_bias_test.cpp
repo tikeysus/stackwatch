@@ -23,7 +23,9 @@
 #include "tracer/tracer.h"
 
 #include <cstdint>
+#include <cerrno>
 #include <cstdio>
+#include <cstring>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -44,6 +46,13 @@ namespace {
 int g_failures = 0;
 int g_skipped = 0;
 int g_cases = 0;
+
+// Whether personality(ADDR_NO_RANDOMIZE) took. Docker's default seccomp
+// profile refuses that call, so it is false under a containerised CI job
+// even though it succeeds on a normal host and in the qemu VM. B5 needs it:
+// its oracle is a second launch of the same fixture, which only lands at the
+// same base while randomization is off.
+bool g_aslr_disabled = false;
 
 constexpr uint64_t kPageSize = 4096;
 
@@ -246,6 +255,13 @@ void casesMapsAgreement() {
 	// share a base and the comparison is exact rather than approximate.
 	if (!fixtureExists("hello_vuln")) {
 		skip("B5 PIE bias equals the image base in /proc/<pid>/maps", "fixture not built");
+	} else if (!g_aslr_disabled) {
+		// Skipped, not failed: with ASLR on, the two launches land at
+		// independently randomized bases and the comparison says nothing
+		// either way. B6 still checks the translated address against this
+		// process's own mappings, so AC 2 keeps a live witness here.
+		skip("B5 PIE bias equals the image base in /proc/<pid>/maps",
+			"ASLR could not be disabled");
 	} else {
 		const pid_t pid = launchStopped(fixture("hello_vuln"));
 		uint64_t observed = 0;
@@ -360,8 +376,10 @@ int main() {
 	std::printf("--- tracer_bias_tests ---\n");
 
 	// Deterministic bases for B1-B7; B8 restores randomization itself.
-	if (personality(ADDR_NO_RANDOMIZE) < 0) {
-		std::printf("[WARN] could not disable ASLR; B5 may be unreliable\n");
+	g_aslr_disabled = personality(ADDR_NO_RANDOMIZE) >= 0;
+	if (!g_aslr_disabled) {
+		std::printf("[WARN] could not disable ASLR (%s); B5 will skip\n",
+			std::strerror(errno));
 	}
 
 	casesBiasValue();
